@@ -488,6 +488,25 @@ pub trait Timeout: Default {
     fn pending_timeout(&self) -> bool;
 }
 
+/// Semantic zones for shell integration (OSC 133).
+///
+/// These zones help distinguish between different parts of terminal content:
+/// - Prompt: The shell prompt line
+/// - Input: User-typed command
+/// - Output: Program output
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SemanticZone {
+    /// Unknown zone (no shell integration or unspecified).
+    #[default]
+    Unknown,
+    /// Shell prompt region.
+    Prompt,
+    /// User input region (command being typed).
+    Input,
+    /// Program output region.
+    Output,
+}
+
 /// Type that handles actions from the parser.
 ///
 /// XXX Should probably not provide default impls for everything, but it makes
@@ -729,6 +748,12 @@ pub trait Handler {
 
     // Set SCP control.
     fn set_scp(&mut self, _char_path: ScpCharPath, _update_mode: ScpUpdateMode) {}
+
+    /// Set semantic zone for shell integration (OSC 133).
+    ///
+    /// The `exit_code` is optionally provided when the zone is Output and
+    /// the command has finished executing (OSC 133;D).
+    fn set_semantic_zone(&mut self, _zone: SemanticZone, _exit_code: Option<i32>) {}
 }
 
 bitflags! {
@@ -1519,6 +1544,44 @@ where
 
             // Reset text cursor color.
             b"112" => self.handler.reset_color(NamedColor::Cursor as usize),
+
+            // Shell integration - semantic zones (OSC 133).
+            // Format: OSC 133 ; <type> [; <params>] ST
+            // Types:
+            //   A/N - Prompt start
+            //   B/I - Input start (user command)
+            //   C   - Output start (command execution)
+            //   D   - Output end (optionally with exit code)
+            b"133" => {
+                if params.len() >= 2 && !params[1].is_empty() {
+                    match params[1] {
+                        // Prompt start
+                        b"A" | b"N" => {
+                            self.handler.set_semantic_zone(SemanticZone::Prompt, None);
+                        },
+                        // Input start (user typing command)
+                        b"B" | b"I" => {
+                            self.handler.set_semantic_zone(SemanticZone::Input, None);
+                        },
+                        // Output start (command output)
+                        b"C" => {
+                            self.handler.set_semantic_zone(SemanticZone::Output, None);
+                        },
+                        // Output end (with optional exit code)
+                        b"D" => {
+                            let exit_code = params
+                                .get(2)
+                                .and_then(|p| str::from_utf8(p).ok())
+                                .and_then(|s| s.parse::<i32>().ok());
+                            // After command ends, return to prompt/unknown state.
+                            self.handler.set_semantic_zone(SemanticZone::Prompt, exit_code);
+                        },
+                        _ => unhandled(params),
+                    }
+                } else {
+                    unhandled(params);
+                }
+            },
 
             _ => unhandled(params),
         }
